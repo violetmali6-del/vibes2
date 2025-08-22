@@ -36,3 +36,18 @@ export function createAverageEmojiIcon(averageRating: number): L.DivIcon {
     className: 'emoji-icon'
   })
 }
+
+export function createAggregateIcon(avg: number | null, count: number): L.DivIcon {
+	const value = avg == null ? '—' : avg.toFixed(2)
+	return L.divIcon({
+		className: 'aggregate-marker',
+		html: `
+			<div style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;background:#fff;border:1px solid rgba(0,0,0,0.15);box-shadow:0 1px 4px rgba(0,0,0,0.1);font-size:12px;">
+				<span>${value}</span>
+				<small style="opacity:0.7">(${count})</small>
+			</div>
+		`,
+		iconSize: [1, 1],
+		iconAnchor: [0, 0]
+	})
+}
