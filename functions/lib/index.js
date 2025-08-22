@@ -37,7 +37,7 @@ exports.rebuildTileAggregates = exports.onRatingDelete = exports.onRatingUpdate 
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 admin.initializeApp();
-const firestore = admin.firestore();
+const rtdb = admin.database();
 function toRadians(deg) {
     return (deg * Math.PI) / 180;
 }
@@ -45,7 +45,7 @@ function lngLatToTile(lng, lat, z) {
     const latRad = toRadians(lat);
     const n = Math.pow(2, z);
     const x = Math.floor(((lng + 180) / 360) * n);
-    const y = Math.floor((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n);
+    const y = Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n);
     return { x, y };
 }
 function tileToBBox(x, y, z) {
@@ -58,21 +58,16 @@ function tileToBBox(x, y, z) {
     const latDegMin = (latRadMax * 180) / Math.PI;
     return { minLat: latDegMin, minLng: lonDegMin, maxLat: latDegMax, maxLng: lonDegMax };
 }
-const ZOOM_LEVELS = [8, 15]; // match frontend LOW and MID
-function makeTileId(z, x, y) {
-    return `${z}_${x}_${y}`;
-}
+const ZOOM_LEVELS = [8, 15];
 async function applyAggregateDelta(z, x, y, deltaCount, deltaSum) {
-    const id = makeTileId(z, x, y);
-    const ref = firestore.collection('tile_aggregates').doc(id);
-    await firestore.runTransaction(async (tx) => {
-        const snap = await tx.get(ref);
-        const bbox = tileToBBox(x, y, z);
-        const prev = snap.exists ? snap.data() : { count: 0, sum: 0 };
-        const nextCount = Math.max(0, (prev.count || 0) + deltaCount);
-        const nextSum = Math.max(0, (prev.sum || 0) + deltaSum);
+    const ref = rtdb.ref(`tile_aggregates/${z}/${x}/${y}`);
+    const bbox = tileToBBox(x, y, z);
+    await ref.transaction((prev) => {
+        const p = prev || { count: 0, sum: 0 };
+        const nextCount = Math.max(0, (p.count || 0) + deltaCount);
+        const nextSum = Math.max(0, (p.sum || 0) + deltaSum);
         const nextAvg = nextCount > 0 ? nextSum / nextCount : null;
-        tx.set(ref, {
+        return {
             z,
             x,
             y,
@@ -80,8 +75,8 @@ async function applyAggregateDelta(z, x, y, deltaCount, deltaSum) {
             sum: nextSum,
             avg: nextAvg,
             bbox,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        }, { merge: true });
+            updatedAt: admin.database.ServerValue.TIMESTAMP
+        };
     });
 }
 async function updateAllLevelsForPoint(lat, lng, deltaCount, deltaSum) {
@@ -90,104 +85,91 @@ async function updateAllLevelsForPoint(lat, lng, deltaCount, deltaSum) {
         await applyAggregateDelta(z, x, y, deltaCount, deltaSum);
     }));
 }
-exports.onRatingCreate = functions.firestore
-    .document('ratings/{ratingId}')
+exports.onRatingCreate = functions.database
+    .ref('/ratings/users/{userId}')
     .onCreate(async (snap) => {
-    const d = snap.data();
-    const lat = d.lat;
-    const lng = d.lng;
-    const emojiRating = Number(d.emojiRating || 0);
-    await updateAllLevelsForPoint(lat, lng, 1, emojiRating);
+    const d = snap.val();
+    const lat = Number(d.lat);
+    const lng = Number(d.lng);
+    const score = Number(d.average ?? d.rating ?? 0);
+    if (!isFinite(lat) || !isFinite(lng))
+        return;
+    await updateAllLevelsForPoint(lat, lng, 1, score);
 });
-exports.onRatingUpdate = functions.firestore
-    .document('ratings/{ratingId}')
+exports.onRatingUpdate = functions.database
+    .ref('/ratings/users/{userId}')
     .onUpdate(async (change) => {
-    const before = change.before.data();
-    const after = change.after.data();
-    const beforeLat = before.lat;
-    const beforeLng = before.lng;
-    const afterLat = after.lat;
-    const afterLng = after.lng;
-    const beforeScore = Number(before.emojiRating || 0);
-    const afterScore = Number(after.emojiRating || 0);
+    const before = change.before.val();
+    const after = change.after.val();
+    const beforeLat = Number(before.lat);
+    const beforeLng = Number(before.lng);
+    const afterLat = Number(after.lat);
+    const afterLng = Number(after.lng);
+    const beforeScore = Number(before.average ?? before.rating ?? 0);
+    const afterScore = Number(after.average ?? after.rating ?? 0);
     const locationChanged = beforeLat !== afterLat || beforeLng !== afterLng;
     const scoreChanged = beforeScore !== afterScore;
-    if (!locationChanged && !scoreChanged) {
+    if (!locationChanged && !scoreChanged)
         return;
-    }
     if (locationChanged) {
-        // remove from old tiles
         await updateAllLevelsForPoint(beforeLat, beforeLng, -1, -beforeScore);
-        // add to new tiles
         await updateAllLevelsForPoint(afterLat, afterLng, 1, afterScore);
     }
     else if (scoreChanged) {
-        // same tiles, only adjust sum
         const delta = afterScore - beforeScore;
         await updateAllLevelsForPoint(afterLat, afterLng, 0, delta);
     }
 });
-exports.onRatingDelete = functions.firestore
-    .document('ratings/{ratingId}')
+exports.onRatingDelete = functions.database
+    .ref('/ratings/users/{userId}')
     .onDelete(async (snap) => {
-    const d = snap.data();
-    const lat = d.lat;
-    const lng = d.lng;
-    const emojiRating = Number(d.emojiRating || 0);
-    await updateAllLevelsForPoint(lat, lng, -1, -emojiRating);
+    const d = snap.val();
+    const lat = Number(d.lat);
+    const lng = Number(d.lng);
+    const score = Number(d.average ?? d.rating ?? 0);
+    if (!isFinite(lat) || !isFinite(lng))
+        return;
+    await updateAllLevelsForPoint(lat, lng, -1, -score);
 });
-// Backfill HTTP endpoint: rebuild aggregates for all ratings
 exports.rebuildTileAggregates = functions.https.onRequest(async (req, res) => {
     try {
         const levels = req.query.levels ? String(req.query.levels).split(',').map(s => Number(s.trim())) : ZOOM_LEVELS;
-        // Clear existing aggregates (optional; controlled by query)
         if (req.query.clear === 'true') {
-            const snap = await firestore.collection('tile_aggregates').get();
-            const batch = firestore.batch();
-            snap.docs.forEach(doc => batch.delete(doc.ref));
-            await batch.commit();
+            await rtdb.ref('tile_aggregates').remove();
         }
-        // Stream ratings and accumulate in memory per tile
+        const ratingsSnap = await rtdb.ref('ratings/users').once('value');
         const acc = new Map();
-        const ratingsSnap = await firestore.collection('ratings').get();
-        ratingsSnap.forEach(doc => {
-            const d = doc.data();
-            const lat = d.lat;
-            const lng = d.lng;
-            const emojiRating = Number(d.emojiRating || 0);
+        ratingsSnap.forEach(child => {
+            const d = child.val();
+            const lat = Number(d.lat);
+            const lng = Number(d.lng);
+            const score = Number(d.average ?? d.rating ?? 0);
             for (const z of levels) {
                 const { x, y } = lngLatToTile(lng, lat, z);
-                const key = makeTileId(z, x, y);
+                const key = `${z}_${x}_${y}`;
                 const prev = acc.get(key) || { z, x, y, count: 0, sum: 0 };
                 prev.count += 1;
-                prev.sum += emojiRating;
+                prev.sum += score;
                 acc.set(key, prev);
             }
+            return false;
         });
-        // Write aggregates in batches
-        const entries = Array.from(acc.values());
-        const chunkSize = 400; // Firestore batch limit
-        for (let i = 0; i < entries.length; i += chunkSize) {
-            const chunk = entries.slice(i, i + chunkSize);
-            const batch = firestore.batch();
-            for (const a of chunk) {
-                const id = makeTileId(a.z, a.x, a.y);
-                const ref = firestore.collection('tile_aggregates').doc(id);
-                const bbox = tileToBBox(a.x, a.y, a.z);
-                batch.set(ref, {
-                    z: a.z,
-                    x: a.x,
-                    y: a.y,
-                    count: a.count,
-                    sum: a.sum,
-                    avg: a.count > 0 ? a.sum / a.count : null,
-                    bbox,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-                }, { merge: true });
-            }
-            await batch.commit();
+        const updates = {};
+        for (const a of acc.values()) {
+            const bbox = tileToBBox(a.x, a.y, a.z);
+            updates[`tile_aggregates/${a.z}/${a.x}/${a.y}`] = {
+                z: a.z,
+                x: a.x,
+                y: a.y,
+                count: a.count,
+                sum: a.sum,
+                avg: a.count > 0 ? a.sum / a.count : null,
+                bbox,
+                updatedAt: admin.database.ServerValue.TIMESTAMP
+            };
         }
-        res.status(200).json({ ok: true, levels, tiles: entries.length });
+        await rtdb.ref().update(updates);
+        res.status(200).json({ ok: true, levels, tiles: Object.keys(updates).length });
     }
     catch (e) {
         console.error(e);
